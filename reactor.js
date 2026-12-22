@@ -1,13 +1,22 @@
 export function widget(type, props, ...children) {
   const safeProps = props || {};
+  const normalizedChildren = children
+    .flat(Infinity)
+    .filter((c) => c != null && c !== false && c !== true)
+    .map((c) =>
+      typeof c === "object"
+        ? c
+        : { type: "#text", props: { nodeValue: String(c) }, key: null, el: null }
+    );
+
   return {
     type,
     props: {
       ...safeProps,
-      children: children.flat().filter(c => c != null && c !== false)
+      children: normalizedChildren,
     },
     key: safeProps.key ?? null,
-    el: null 
+    el: null,
   };
 }
 
@@ -16,6 +25,7 @@ export function createComponent({ state, render, container }) {
   let currentDOM = null;
   let vdom = null;
   let isPending = false;
+
   function queueUpdate() {
     if (!isPending) {
       isPending = true;
@@ -27,13 +37,20 @@ export function createComponent({ state, render, container }) {
       });
     }
   }
+
   function setState(newState) {
-    currentState = typeof newState === 'function' ? newState(currentState) : { ...currentState, ...newState };
+    currentState =
+      typeof newState === "function"
+        ? newState(currentState)
+        : { ...currentState, ...newState };
     queueUpdate();
   }
+
   const nextVDOM = render(currentState, setState);
   currentDOM = reconcile(container, currentDOM, vdom, nextVDOM);
   vdom = nextVDOM;
+
+  return { setState };
 }
 
 function reconcile(parent, dom, oldVNode, newVNode) {
@@ -41,57 +58,64 @@ function reconcile(parent, dom, oldVNode, newVNode) {
     if (dom) dom.remove();
     return null;
   }
-  if (typeof newVNode !== 'object') {
-    if (typeof oldVNode !== 'object' && dom) {
-      if (dom.nodeValue !== String(newVNode)) {
-        dom.nodeValue = String(newVNode);
+
+  if (newVNode.type === "#text") {
+    if (oldVNode && oldVNode.type === "#text" && dom) {
+      if (dom.nodeValue !== newVNode.props.nodeValue) {
+        dom.nodeValue = newVNode.props.nodeValue;
       }
+      newVNode.el = dom;
       return dom;
     }
-    const newDom = document.createTextNode(String(newVNode));
+    const newDom = document.createTextNode(newVNode.props.nodeValue);
+    newVNode.el = newDom;
     if (dom) parent.replaceChild(newDom, dom);
     else parent.appendChild(newDom);
     return newDom;
   }
+
   if (!oldVNode || oldVNode.type !== newVNode.type) {
     const newDom = document.createElement(newVNode.type);
     newVNode.el = newDom;
     updateProps(newDom, {}, newVNode.props);
-    newVNode.props.children.forEach(child => reconcile(newDom, null, null, child));    
+    newVNode.props.children.forEach((child) =>
+      reconcile(newDom, null, null, child)
+    );
     if (dom) parent.replaceChild(newDom, dom);
     else parent.appendChild(newDom);
     return newDom;
   }
+
   newVNode.el = dom;
-  updateProps(dom, oldVNode.props || {}, newVNode.props);   
+  updateProps(dom, oldVNode.props || {}, newVNode.props);
+
   const oldChildren = oldVNode.props.children || [];
-  const newChildren = newVNode.props.children || [];  
+  const newChildren = newVNode.props.children || [];
   const oldMatchMap = new Map();
-  const originalDomNodes = Array.from(dom.childNodes);
+
   oldChildren.forEach((child, idx) => {
-    const isObj = child && typeof child === 'object';
-    const key = isObj && child.key != null ? `k_${child.key}` : `i_${typeof child}_${idx}`;
-    const actualDomNode = isObj ? child.el : originalDomNodes[idx];    
-    oldMatchMap.set(key, { child, node: actualDomNode });
+    const key = child.key != null ? `k_${child.key}` : `i_${idx}`;
+    oldMatchMap.set(key, child);
   });
+
   let lastPlacedNode = null;
   newChildren.forEach((newChild, idx) => {
-    const isObj = newChild && typeof newChild === 'object';
-    const key = isObj && newChild.key != null ? `k_${newChild.key}` : `i_${typeof newChild}_${idx}`;
+    const key = newChild.key != null ? `k_${newChild.key}` : `i_${idx}`;
     const matched = oldMatchMap.get(key);
     let childDom = null;
 
     if (matched) {
-      childDom = reconcile(dom, matched.node, matched.child, newChild);
+      childDom = reconcile(dom, matched.el, matched, newChild);
       oldMatchMap.delete(key);
     } else {
       childDom = reconcile(dom, null, null, newChild);
     }
+
     if (childDom) {
-      if (isObj) {
-        newChild.el = childDom;
-      }
-      const expectedNext = lastPlacedNode ? lastPlacedNode.nextSibling : dom.firstChild;
+      newChild.el = childDom;
+      const expectedNext = lastPlacedNode
+        ? lastPlacedNode.nextSibling
+        : dom.firstChild;
       if (childDom !== expectedNext) {
         if (lastPlacedNode) {
           lastPlacedNode.after(childDom);
@@ -102,8 +126,9 @@ function reconcile(parent, dom, oldVNode, newVNode) {
       lastPlacedNode = childDom;
     }
   });
-  oldMatchMap.forEach(({ node }) => {
-    if (node) node.remove();
+
+  oldMatchMap.forEach((unmatchedChild) => {
+    if (unmatchedChild.el) unmatchedChild.el.remove();
   });
 
   return dom;
@@ -111,33 +136,47 @@ function reconcile(parent, dom, oldVNode, newVNode) {
 
 function updateProps(dom, oldProps, newProps) {
   for (const name in oldProps) {
-    if (name !== 'children' && !(name in newProps)) {
-      if (name.startsWith('on')) {
-        dom.removeEventListener(name.toLowerCase().substring(2), oldProps[name]);
-      } else if (name === 'style') {
-        dom.removeAttribute('style');
-      } else {
-        dom[name] = '';
-      }
+    if (name === "children" || name === "key" || name in newProps) continue;
+
+    if (name.startsWith("on")) {
+      const eventName = name.toLowerCase().substring(2);
+      dom.removeEventListener(eventName, oldProps[name]);
+    } else if (name === "style") {
+      dom.removeAttribute("style");
+    } else if (name === "class" || name === "className") {
+      dom.removeAttribute("class");
+    } else if (name in dom) {
+      dom[name] = "";
+    } else {
+      dom.removeAttribute(name);
     }
   }
+
   for (const name in newProps) {
-    if (name !== 'children' && oldProps[name] !== newProps[name]) {
-      if (name.startsWith('on')) {
-        const eventName = name.toLowerCase().substring(2);
-        if (oldProps[name]) dom.removeEventListener(eventName, oldProps[name]);
-        dom.addEventListener(eventName, newProps[name]);
-      } else if (name === 'style' && typeof newProps[name] === 'object') {
-        const oldStyle = oldProps[name] || {};
-        for (const styleKey in oldStyle) {
-          if (!(styleKey in newProps[name])) {
-            dom.style[styleKey] = '';
-          }
+    if (name === "children" || name === "key" || oldProps[name] === newProps[name]) {
+      continue;
+    }
+
+    if (name.startsWith("on")) {
+      const eventName = name.toLowerCase().substring(2);
+      if (oldProps[name]) dom.removeEventListener(eventName, oldProps[name]);
+      dom.addEventListener(eventName, newProps[name]);
+    } else if (name === "style" && typeof newProps[name] === "object") {
+      const oldStyle = oldProps[name] || {};
+      for (const styleKey in oldStyle) {
+        if (!(styleKey in newProps[name])) {
+          dom.style[styleKey] = "";
         }
-        Object.assign(dom.style, newProps[name]);
-      } else {
-        dom[name] = newProps[name] == null ? '' : newProps[name];
       }
+      Object.assign(dom.style, newProps[name]);
+    } else if (name === "class" || name === "className") {
+      dom.className = newProps[name] || "";
+    } else if (name in dom && typeof dom[name] !== "object") {
+      dom[name] = newProps[name] == null ? "" : newProps[name];
+    } else if (newProps[name] == null || newProps[name] === false) {
+      dom.removeAttribute(name);
+    } else {
+      dom.setAttribute(name, newProps[name] === true ? "" : String(newProps[name]));
     }
   }
 }
